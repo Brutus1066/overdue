@@ -3,6 +3,7 @@
 use crate::{Job, Scan, Status, ago, files};
 use jiff::Timestamp;
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Command;
 
 pub type Unit = HashMap<String, String>;
@@ -171,7 +172,19 @@ fn read(user: bool) -> Result<Vec<Job>, String> {
 }
 
 pub fn collect(scan: &mut Scan) {
-    for (user, who) in [(false, "systemd"), (true, "systemd (your user)")] {
+    // The check systemd itself uses to tell whether it is running the machine.
+    if !Path::new("/run/systemd/system").is_dir() {
+        return;
+    }
+    // As root through sudo, or over ssh, there is often no user session to ask.
+    let session =
+        std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
+    let scopes: &[(bool, &str)] = if session {
+        &[(false, "systemd"), (true, "systemd (your user)")]
+    } else {
+        &[(false, "systemd")]
+    };
+    for &(user, who) in scopes {
         match read(user) {
             Ok(mut jobs) => {
                 if user {

@@ -69,7 +69,7 @@ fn print(job: &Job, details: bool, now: Timestamp) {
         println!("            last run: {}", ago(last, now));
     }
     if let Some(next) = job.next_run.filter(|n| *n > now) {
-        let local = next.to_zoned(TimeZone::system());
+        let local = next.to_zoned_datetime(TimeZone::system());
         println!("            next run: {}", local.strftime("%Y-%m-%d %H:%M"));
     }
 }

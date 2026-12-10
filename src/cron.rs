@@ -62,12 +62,20 @@ fn check(job: &mut Job, command: &str) {
 }
 
 fn daemon_running() -> Option<bool> {
+    // systemd-cron turns crontabs into systemd timers, so there is no daemon to find.
+    let generator = "systemd/system-generators/systemd-crontab-generator";
+    if ["/usr/lib", "/lib"]
+        .iter()
+        .any(|d| Path::new(d).join(generator).exists())
+    {
+        return Some(true);
+    }
     // Some servers hide other users' processes. Then cron cannot be looked for.
     std::fs::read_to_string("/proc/1/comm").ok()?;
     let processes = std::fs::read_dir("/proc").ok()?;
     Some(processes.flatten().any(|p| {
         std::fs::read_to_string(p.path().join("comm"))
-            .is_ok_and(|name| matches!(name.trim(), "cron" | "crond"))
+            .is_ok_and(|name| matches!(name.trim(), "cron" | "crond" | "fcron"))
     }))
 }
 

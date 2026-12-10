@@ -10,7 +10,11 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 function When($d) { if ($d -and $d.Year -gt 2000) { $d.ToUniversalTime().ToString('o') } }
+$me = [Security.Principal.WindowsIdentity]::GetCurrent()
 $list = foreach ($t in Get-ScheduledTask) {
+  $u = [string]$t.Principal.UserId
+  # %LOCALAPPDATA% and the like mean other folders for another account.
+  $mine = ($u -eq '') -or ($u -eq $me.User.Value) -or ($u -ieq $me.Name) -or ($u -ieq $env:USERNAME)
   $i = $null
   try { $i = $t | Get-ScheduledTaskInfo } catch {}
   [pscustomobject]@{
@@ -21,6 +25,7 @@ $list = foreach ($t in Get-ScheduledTask) {
     last = if ($i) { When $i.LastRunTime } else { $null }
     next = if ($i) { When $i.NextRunTime } else { $null }
     result = if ($i) { [uint32]$i.LastTaskResult } else { 0 }
+    catchup = [bool]$t.Settings.StartWhenAvailable
     triggers = @($t.Triggers | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{
       kind = $_.CimClass.CimClassName
       enabled = [bool]$_.Enabled
@@ -32,8 +37,8 @@ $list = foreach ($t in Get-ScheduledTask) {
       during = [string]$_.Repetition.Duration
     } })
     actions = @($t.Actions | Where-Object { $_.Execute } | ForEach-Object { [pscustomobject]@{
-      execute = [Environment]::ExpandEnvironmentVariables($_.Execute)
-      arguments = [Environment]::ExpandEnvironmentVariables([string]$_.Arguments)
+      execute = if ($mine) { [Environment]::ExpandEnvironmentVariables($_.Execute) } else { $_.Execute }
+      arguments = if ($mine) { [Environment]::ExpandEnvironmentVariables([string]$_.Arguments) } else { [string]$_.Arguments }
     } })
   }
 }
@@ -53,6 +58,8 @@ pub struct Task {
     #[serde(deserialize_with = "stamp")]
     pub next: Option<Timestamp>,
     pub result: u32,
+    /// "Run as soon as possible after a scheduled start is missed".
+    pub catchup: bool,
     pub triggers: Vec<Trigger>,
     pub actions: Vec<Action>,
 }
@@ -141,16 +148,21 @@ pub fn judge(task: &Task, now: Timestamp) -> Job {
         return job;
     }
 
+    // robocopy, the usual tool for backups, exits with 1 to 7 when it worked.
+    let robocopy = job.command.to_ascii_lowercase().contains("robocopy") && task.result < 8;
     if task.last.is_some()
+        && !robocopy
         && let Some(why) = failure(task.result)
     {
         job.find(Status::Failing, why);
     }
 
-    if task.state != "Running"
-        && let Some(why) = lateness(task, now)
-    {
+    if let Some(why) = lateness(task, now) {
         job.find(Status::Late, why);
+        if !task.catchup && task.state != "Running" {
+            job.reasons
+                .push("it is not set to catch up on runs missed while the PC was off".into());
+        }
     }
     job
 }
@@ -182,7 +194,9 @@ pub fn failure(code: u32) -> Option<String> {
 /// Says why a task with a clock schedule should have run by now.
 fn lateness(task: &Task, now: Timestamp) -> Option<String> {
     let grace = SignedDuration::from_hours(1);
-    if let Some(next) = task.next
+    let running = task.state == "Running";
+    if !running
+        && let Some(next) = task.next
         && now.duration_since(next) > grace
     {
         return Some(format!("it was due {} and has not run", ago(next, now)));
@@ -196,6 +210,17 @@ fn lateness(task: &Task, now: Timestamp) -> Option<String> {
         .min_by_key(|(every, _)| *every)?;
     // Twice the period, so that one run skipped while the PC was off is no alarm.
     let allowed = every.checked_mul(2)?.checked_add(grace)?;
+    if running {
+        let last = task.last?;
+        let busy = now.duration_since(last);
+        return (busy > allowed).then(|| {
+            format!(
+                "it should run every {} but has been running for {}",
+                span(every),
+                span(busy)
+            )
+        });
+    }
     match task.last {
         Some(last) if now.duration_since(last) > allowed && start < last => Some(format!(
             "it should run every {} but last ran {}",
@@ -238,7 +263,7 @@ fn duration(text: &str) -> Option<SignedDuration> {
 fn time(text: &str) -> Option<Timestamp> {
     text.parse().ok().or_else(|| {
         let local: DateTime = text.parse().ok()?;
-        Some(local.to_zoned(TimeZone::system()).ok()?.timestamp())
+        TimeZone::system().to_timestamp(local).ok()
     })
 }
 

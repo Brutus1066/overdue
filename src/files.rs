@@ -68,11 +68,21 @@ pub fn script_in<'a>(program: &str, arguments: &'a [String]) -> Option<&'a str> 
     if !INTERPRETERS.contains(&name) {
         return None;
     }
-    let path = arguments
-        .iter()
-        .map(String::as_str)
-        // `-x` and `/c` are options. `/home/a/x.sh` is not.
-        .find(|a| !a.starts_with('-') && !(a.starts_with('/') && a.len() <= 3))?;
+    let option = |a: &str| {
+        // `-x`, `/c` and `//B` are options. `/home/a/x.sh` is not.
+        a.starts_with('-') || a.starts_with("//") || (a.starts_with('/') && a.len() <= 3)
+    };
+    let path = if matches!(name, "powershell" | "pwsh") {
+        // PowerShell takes options with values, such as `-ExecutionPolicy Bypass`,
+        // so only the value of `-File` is certain to be a script.
+        let at = arguments.iter().position(|a| {
+            let a = a.to_ascii_lowercase();
+            a.len() >= 2 && "-file".starts_with(&a)
+        })?;
+        arguments.get(at + 1)?.as_str()
+    } else {
+        arguments.iter().map(String::as_str).find(|a| !option(a))?
+    };
     let extension = Path::new(path).extension()?.to_str()?;
     SCRIPTS
         .iter()

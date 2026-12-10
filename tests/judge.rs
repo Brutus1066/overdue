@@ -188,3 +188,47 @@ fn an_inactive_timer_is_broken_only_if_it_was_meant_to_run() {
         Status::Off
     );
 }
+
+#[test]
+fn robocopy_codes_below_8_mean_it_worked() {
+    let mut task = daily(Some("2026-12-10T02:00:00Z"), 3);
+    task.actions.push(Action {
+        execute: "robocopy.exe".into(),
+        arguments: r"C:\Photos D:\Backup /MIR".into(),
+    });
+    assert_eq!(status(&task), Status::Ok);
+    task.result = 8;
+    assert_eq!(status(&task), Status::Failing);
+}
+
+#[test]
+fn a_timetabled_task_that_never_finishes_is_late() {
+    let mut task = daily(Some("2026-12-10T02:00:00Z"), 0x41301);
+    task.state = "Running".into();
+    assert_eq!(status(&task), Status::Ok);
+    task.last = Some(at("2026-12-01T02:00:00Z"));
+    let job = windows::judge(&task, at(NOW));
+    assert_eq!(job.status, Status::Late);
+    assert!(job.reasons[0].contains("has been running for 9 days"));
+}
+
+#[test]
+fn a_late_task_says_when_it_does_not_catch_up() {
+    let mut task = daily(Some("2026-11-20T02:00:00Z"), 0);
+    assert_eq!(windows::judge(&task, at(NOW)).reasons.len(), 2);
+    task.catchup = true;
+    assert_eq!(windows::judge(&task, at(NOW)).reasons.len(), 1);
+}
+
+#[test]
+fn powershell_scripts_are_found_after_file_whatever_comes_before() {
+    let args = files::words(r#"-NoProfile -ExecutionPolicy Bypass -File "/opt/my jobs/run.ps1""#);
+    assert_eq!(
+        files::script_in("pwsh", &args),
+        Some("/opt/my jobs/run.ps1")
+    );
+    let args = files::words("-ExecutionPolicy Bypass -Command Get-Date");
+    assert_eq!(files::script_in("powershell.exe", &args), None);
+    let args = files::words("//B //Nologo /opt/job.vbs");
+    assert_eq!(files::script_in("wscript.exe", &args), Some("/opt/job.vbs"));
+}
