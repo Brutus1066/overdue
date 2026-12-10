@@ -2,6 +2,8 @@
 
 Which of your scheduled jobs have quietly stopped working?
 
+![overdue finding a broken and a failing job](https://raw.githubusercontent.com/Brutus1066/overdue/main/docs/overdue.png)
+
 A backup task that has failed since March looks exactly like one that works: neither says anything. `overdue` reads your scheduler and tells you which is which. It needs no setup, no server and no changes to your jobs, and it uses no network.
 
 ```
