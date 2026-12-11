@@ -1,5 +1,7 @@
 # overdue
 
+[![RepoShine 96/100](https://img.shields.io/badge/RepoShine-96%2F100-0b6e7a)](https://kindware.dev/reposhine/?repo=Brutus1066/overdue)
+
 Which of your scheduled jobs have quietly stopped working?
 
 ![overdue finding a broken and a failing job](https://raw.githubusercontent.com/Brutus1066/overdue/main/docs/overdue.png)
