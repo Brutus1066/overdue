@@ -1,6 +1,7 @@
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
+use overdue::cronlog::Log;
 use overdue::windows::{Action, Task, Trigger};
-use overdue::{Status, cron, files, systemd, windows};
+use overdue::{Job, Status, cron, files, systemd, windows};
 
 fn at(text: &str) -> Timestamp {
     text.parse().unwrap()
@@ -140,23 +141,184 @@ fn relative_and_network_paths_are_never_called_missing() {
     assert!(!files::is_missing(r"\\server\share\backup.exe"));
 }
 
+fn crontab(text: &str, strict: bool, user: Option<&str>, log: Result<&Log, &str>) -> Vec<Job> {
+    let source = cron::Source {
+        name: "x",
+        user,
+        changed: Some(at("2026-01-01T00:00:00Z")),
+        strict,
+    };
+    let known = |u: &str| matches!(u, "root" | "me");
+    cron::jobs(text, &source, known, log, at(NOW), &TimeZone::UTC)
+}
+
+/// cron's log from `from` on, with these starts by root.
+fn log(from: &str, starts: &[(&str, &str)]) -> Log {
+    let mut log = Log::default();
+    log.add(at(from), None, "(CRON) INFO (Running @reboot jobs)");
+    for (time, command) in starts {
+        log.add(at(time), Some(1), &format!("(root) CMD ({command})"));
+    }
+    log
+}
+
 #[test]
 fn crontab_lines_are_read_and_the_rest_skipped() {
     let text = "# a comment\nPATH=/usr/bin\nMAILTO = \"\"\n\n\
                 */5 * * * * /usr/bin/true --quiet\n@daily FOO=1 backup\n";
-    let jobs = cron::jobs(text, "crontab", false);
+    let jobs = crontab(text, true, Some("me"), Err("no log"));
     assert_eq!(jobs.len(), 2);
-    assert_eq!(jobs[0].name, "crontab:5");
+    assert_eq!(jobs[0].name, "x:5");
     assert_eq!(jobs[0].command, "/usr/bin/true --quiet");
     assert_eq!(jobs[1].command, "FOO=1 backup");
-    // cron keeps no results, so a job that looks all right is not called fine.
+    // without a record, a job that looks all right is not called fine
     assert_eq!(jobs[1].status, Status::Unknown);
+    assert_eq!(jobs[1].reasons, ["no log"]);
 }
 
 #[test]
 fn system_crontabs_name_a_user_before_the_command() {
-    let jobs = cron::jobs("17 * * * * root run-parts /etc/cron.hourly", "x", true);
-    assert_eq!(jobs[0].command, "run-parts /etc/cron.hourly");
+    let jobs = crontab(
+        "17 *\t* * *  root\trun-parts  /etc/x\n",
+        true,
+        None,
+        Err(""),
+    );
+    assert_eq!(jobs[0].command, "run-parts  /etc/x");
+}
+
+#[test]
+fn one_bad_line_makes_debians_cron_ignore_the_whole_file() {
+    for (text, why) in [
+        (
+            "* * * * * root a\n61 * * * * root b\n",
+            "line 2: \"61\" is not a minute",
+        ),
+        (
+            "* * * * * root a\n* * * * * /bin/b c\n",
+            "no account \"/bin/b\"",
+        ),
+        (
+            "* * * * * root a\n* * * * * root b",
+            "does not end with a line break",
+        ),
+    ] {
+        let jobs = crontab(text, true, None, Err(""));
+        assert_eq!(jobs.len(), 1, "{text}");
+        assert_eq!(jobs[0].status, Status::Broken);
+        assert!(jobs[0].reasons[0].contains(why), "{:?}", jobs[0].reasons);
+    }
+    // other versions of cron only leave out the line
+    let jobs = crontab(
+        "* * * * * root a\n61 * * * * root b\n",
+        false,
+        None,
+        Err(""),
+    );
+    assert_eq!(jobs[0].status, Status::Unknown);
+    assert_eq!(jobs[1].status, Status::Broken);
+    // a comment at the end without a line break loses no job
+    let jobs = crontab("* * * * * root a\n# end", true, None, Err(""));
+    assert_eq!(jobs[0].status, Status::Unknown);
+}
+
+#[test]
+fn a_cron_job_is_judged_by_crons_own_log() {
+    // NOW is 2026-12-10 12:00
+    let daily = "30 3 * * * root backup\n";
+    let status = |text: &str, l: &Log| crontab(text, true, None, Ok(l)).remove(0);
+    let ran = log(
+        "2026-11-01T00:00:00Z",
+        &[("2026-12-10T03:30:01Z", "backup")],
+    );
+    assert_eq!(status(daily, &ran).status, Status::Ran);
+    assert_eq!(
+        status(daily, &ran).last_run,
+        Some(at("2026-12-10T03:30:01Z"))
+    );
+    // one missed turn is no alarm, two are
+    let once = log(
+        "2026-11-01T00:00:00Z",
+        &[("2026-12-09T03:30:01Z", "backup")],
+    );
+    assert_eq!(status(daily, &once).status, Status::Ran);
+    let stopped = log(
+        "2026-11-01T00:00:00Z",
+        &[("2026-12-07T03:30:01Z", "backup")],
+    );
+    let job = status(daily, &stopped);
+    assert_eq!(job.status, Status::Late);
+    assert!(
+        job.reasons[0].contains("last started 3 days ago"),
+        "{:?}",
+        job.reasons
+    );
+    let never = log("2026-11-01T00:00:00Z", &[("2026-12-10T03:30:01Z", "other")]);
+    assert_eq!(status(daily, &never).status, Status::Late);
+    // the log does not go back far enough to know
+    let short = log("2026-12-09T12:00:00Z", &[]);
+    assert_eq!(status(daily, &short).status, Status::Unknown);
+    assert!(status(daily, &short).reasons[0].contains("too short to tell"));
+    // a monthly job that was not due twice since the log began
+    assert_eq!(
+        status("0 0 1 * * root backup\n", &never).status,
+        Status::Unknown
+    );
+    // a clock change moves a run by an hour
+    let moved = log(
+        "2026-11-01T00:00:00Z",
+        &[("2026-12-09T02:30:01Z", "backup")],
+    );
+    assert_eq!(status(daily, &moved).status, Status::Ran);
+}
+
+#[test]
+fn a_crontab_changed_today_is_not_late() {
+    let l = log("2026-11-01T00:00:00Z", &[]);
+    let source = cron::Source {
+        name: "x",
+        changed: Some(at("2026-12-10T09:00:00Z")),
+        ..cron::Source::default()
+    };
+    let jobs = cron::jobs(
+        "30 3 * * * root a\n",
+        &source,
+        |_| true,
+        Ok(&l),
+        at(NOW),
+        &TimeZone::UTC,
+    );
+    assert_eq!(jobs[0].status, Status::Unknown);
+    assert!(
+        jobs[0].reasons[0].contains("changed 3 hours ago"),
+        "{:?}",
+        jobs[0].reasons
+    );
+}
+
+#[test]
+fn a_failure_in_crons_log_is_a_failure() {
+    let mut l = log(
+        "2026-11-01T00:00:00Z",
+        &[("2026-12-10T03:30:01Z", "backup")],
+    );
+    let failed = "(CRON) error (grandchild #1 failed with exit status 3)";
+    l.add(at("2026-12-10T03:31:00Z"), Some(9), failed);
+    let job = crontab("30 3 * * * root backup\n", true, None, Ok(&l)).remove(0);
+    assert_eq!(job.status, Status::Failing);
+    assert!(job.reasons[0].contains("exit code 3"));
+}
+
+#[test]
+fn the_shared_form_has_one_kind_for_each_status() {
+    let mut job = Job::new("a\u{1b}[2J", "cron");
+    job.find(Status::Late, "why");
+    let f = job.to_core();
+    assert_eq!(
+        (f.kind, f.severity),
+        ("job-late", kindware_core::Severity::High)
+    );
+    assert!(!f.subject.contains('\u{1b}'));
 }
 
 fn unit(text: &str) -> systemd::Unit {
@@ -167,7 +329,7 @@ fn unit(text: &str) -> systemd::Unit {
 fn a_failed_service_behind_a_working_timer_is_failing() {
     let timer = unit("Id=a.timer\nUnit=a.service\nActiveState=active\nUnitFileState=enabled\n");
     let service = unit("Id=a.service\nResult=exit-code\nExecMainStatus=3\nActiveState=failed\n");
-    let job = systemd::judge_timer(&timer, Some(&service), at(NOW));
+    let job = systemd::judge_timer(&timer, Some(&service), None, at(NOW));
     assert_eq!(job.status, Status::Failing);
     assert_eq!(job.reasons, ["the last run failed: exit code 3"]);
 }
@@ -175,7 +337,7 @@ fn a_failed_service_behind_a_working_timer_is_failing() {
 #[test]
 fn an_inactive_timer_is_broken_only_if_it_was_meant_to_run() {
     let service = unit("Id=a.service\nResult=success\n");
-    let judge = |text| systemd::judge_timer(&unit(text), Some(&service), at(NOW)).status;
+    let judge = |text| systemd::judge_timer(&unit(text), Some(&service), None, at(NOW)).status;
     let enabled = "Id=a.timer\nActiveState=inactive\nUnitFileState=enabled\n";
     assert_eq!(judge(enabled), Status::Broken);
     assert_eq!(
@@ -184,7 +346,7 @@ fn an_inactive_timer_is_broken_only_if_it_was_meant_to_run() {
     );
     let skipped = format!("{enabled}ConditionResult=no\nConditionTimestamp=Thu 2026-12-10\n");
     assert_eq!(
-        systemd::judge_timer(&unit(&skipped), Some(&service), at(NOW)).status,
+        systemd::judge_timer(&unit(&skipped), Some(&service), None, at(NOW)).status,
         Status::Off
     );
 }

@@ -1,11 +1,15 @@
 //! Finds scheduled jobs that have quietly stopped working.
 
 pub mod cron;
+pub mod cronlog;
 pub mod files;
+pub mod fresh;
+pub mod schedule;
 pub mod systemd;
 pub mod windows;
 
 use jiff::Timestamp;
+use kindware_core::{Finding, Severity, text::clean};
 use serde::Serialize;
 
 /// How a job is doing. The order is the order of the report, worst first.
@@ -20,6 +24,8 @@ pub enum Status {
     Late,
     /// There is nothing to judge it by.
     Unknown,
+    /// It started when it should. How it ended is not recorded.
+    Ran,
     Ok,
     /// Switched off, which somebody presumably meant.
     Off,
@@ -36,6 +42,7 @@ impl Status {
             Status::Failing => "FAILING",
             Status::Late => "LATE",
             Status::Unknown => "CAN'T TELL",
+            Status::Ran => "STARTED",
             Status::Ok => "OK",
             Status::Off => "OFF",
         }
@@ -45,7 +52,8 @@ impl Status {
 #[derive(Clone, Debug, Serialize)]
 pub struct Job {
     pub name: String,
-    /// Where the job is defined: "Task Scheduler", "systemd" or "cron".
+    /// Where the job is defined: "Task Scheduler", "systemd", "cron", or "files" for what
+    /// `--fresh` looks at.
     pub source: &'static str,
     pub status: Status,
     /// Why, in words. Empty when there is nothing to say.
@@ -68,6 +76,21 @@ impl Job {
         }
     }
 
+    /// The same in the shape every Kindware tool uses.
+    pub fn to_core(&self) -> Finding {
+        let (severity, kind) = match self.status {
+            Status::Broken => (Severity::High, "job-broken"),
+            Status::Failing => (Severity::High, "job-failing"),
+            Status::Late => (Severity::High, "job-late"),
+            Status::Unknown => (Severity::Low, "job-unknown"),
+            Status::Ran => (Severity::Info, "job-started"),
+            Status::Ok => (Severity::Info, "job-ok"),
+            Status::Off => (Severity::Info, "job-off"),
+        };
+        let reasons = clean(&self.reasons.join("; "), 400);
+        Finding::new(severity, kind, clean(&self.name, 200), reasons).distinguished_by(self.source)
+    }
+
     /// Records a finding. The worst one decides the status.
     pub fn find(&mut self, status: Status, reason: impl Into<String>) {
         self.status = self.status.min(status);
@@ -83,8 +106,9 @@ pub struct Scan {
     pub errors: Vec<String>,
 }
 
-/// Reads every scheduler on this machine. `system` includes Windows' own tasks.
-pub fn scan(system: bool) -> Scan {
+/// Reads every scheduler on this machine. `system` includes Windows' own tasks. `fresh` are
+/// the folders that jobs should keep filling.
+pub fn scan(system: bool, fresh: &[fresh::Rule]) -> Scan {
     let mut scan = Scan::default();
     if cfg!(windows) {
         windows::collect(system, &mut scan);
@@ -94,6 +118,12 @@ pub fn scan(system: bool) -> Scan {
     } else {
         scan.errors
             .push("only Windows and Linux are supported".into());
+    }
+    for rule in fresh {
+        match fresh::check(rule, Timestamp::now()) {
+            Ok(job) => scan.jobs.push(job),
+            Err(e) => scan.errors.push(e),
+        }
     }
     scan.jobs
         .sort_by_cached_key(|j| (j.status, j.name.to_lowercase()));

@@ -17,7 +17,7 @@ LATE        Nightly database dump
 BROKEN      Sync notes
             the script is gone: C:\Users\me\scripts\sync.ps1
 
-14 jobs: 3 with problems, 9 fine, 2 off, 0 that cannot be judged.
+14 jobs: 3 with problems, 9 fine, 0 started on time, 2 off, 0 that cannot be judged.
 ```
 
 ## Install
@@ -44,7 +44,10 @@ overdue --all           # every job
 overdue backup          # details of jobs with "backup" in the name
 overdue -i "Sync notes" # leave a job out
 overdue --system        # Windows: include Windows' own tasks
-overdue --json
+overdue --fresh /backup=2d   # is there a new backup, and is it a real one?
+sudo overdue            # Linux: also cron's log and other users' crontabs
+overdue --json          # everything, for scripts
+overdue --jsonl         # one line per problem, in the form all Kindware tools share
 ```
 
 Exit code: `0` nothing wrong, `1` something is, `2` something could not be checked.
@@ -53,22 +56,51 @@ Exit code: `0` nothing wrong, `1` something is, `2` something could not be check
 
 | | Meaning |
 |---|---|
-| `BROKEN` | The program or script is gone, an enabled timer is not running, or no cron service is running |
+| `BROKEN` | It cannot run: its program or script is gone, its timer is not running, cron ignores its file, or no cron service is running |
 | `FAILING` | The last run did not succeed |
-| `LATE` | It should have run by now |
+| `LATE` | It should have run by now, or has been running for far too long |
+| `STARTED` | cron started it on time, but does not say how it ended (shown with `--all`) |
 | `CAN'T TELL` | There is nothing to judge it by (shown with `--all`) |
 | `OFF` | Disabled, or systemd skips it on this machine (shown with `--all`) |
 
 - **Windows:** Task Scheduler. A job on a daily, weekly or repeating timetable is late after missing two turns. Jobs that start at logon or on an event have no timetable, so they are never called late. A timetabled job still running long after its next turn is called late too. robocopy's exit codes 1 to 7 count as success, as robocopy means them.
-- **Linux:** systemd timers (system and, when you have a login session, your user's), services in the failed state, your crontab, `/etc/crontab` and `/etc/cron.d`.
+- **systemd:** timers (the system's and, when you have a login session, your user's) and services in the failed state. A job that has been running for more than a day is reported, because systemd does not start it again while it hangs.
+- **cron:** `/etc/crontab`, `/etc/cron.d`, the scripts in `/etc/cron.daily` and its siblings, and your crontab; with `sudo`, everybody's.
+
+### cron jobs that never start
+
+cron does not complain when it ignores something. On Debian, Ubuntu and their relatives `overdue` reports:
+
+- a file in `/etc/cron.d` with a dot in its name, not owned by root, or writable by its group
+- a file that cron ignores **as a whole, good lines included**, because of one line it cannot read, an account that does not exist, or a missing line break at the end
+- a script such as `/etc/cron.daily/backup.sh`: `run-parts` passes over names with a dot
+
+These rules were taken from what the real cron does with such files, not from its manual.
+
+cron does write every start to the system log. With `sudo` (or as a member of `adm` or `systemd-journal`), `overdue` compares that with the timetable: a job that missed two turns in a row is `LATE`. It only says so when the log goes back far enough and the crontab has not been changed since. If cron is set to log failures (`EXTRA_OPTS="-L 5"` in `/etc/default/cron` on Debian), a failed run is `FAILING` with its exit code.
+
+### Jobs that succeed and do nothing
+
+A backup script can end with success and have written nothing. Name the folder it fills and how often:
+
+```sh
+overdue --fresh /backup/db=1d --fresh "D:\Backups=1w"
+```
+
+```
+FAILING     /backup/db
+            its newest file (db-2026-12-20.sql.gz) has only 20 bytes, and the ones before about 35.2 MB
+```
+
+The newest file must be younger than the age (`m`, `h`, `d`, `w`), must not be empty, and must not be less than a tenth of the usual size of the files of that kind before it.
 
 ## What it cannot see
 
-- **cron keeps no record of results.** `overdue` can only tell that a cron job's program is missing or that cron is not running. It does not call such a job fine.
-- **Other people's jobs.** Without administrator or root rights, some jobs are hidden from you, and other users' crontabs are not read.
-- **A job that "succeeds" and does nothing.** If a script swallows its errors and exits with 0, the scheduler sees success, and so does `overdue`.
+- **How a cron job ended**, unless cron is set to log failures. Such a job is called `STARTED`, never fine. Without access to cron's log it is `CAN'T TELL`.
+- **Other people's jobs.** Without administrator or root rights, some jobs are hidden from you.
+- **A job that "succeeds" and does nothing.** If a script swallows its errors and exits with 0, the scheduler sees success, and so does `overdue`, unless you use `--fresh`.
 - **A PC that was off.** A job that missed its turns because the computer was off or asleep is still reported as late: the job really did not run. `overdue` says when the task is not set to catch up afterwards, which is usually the fix.
-- Scripts in `/etc/cron.daily` and its siblings are not checked one by one.
+- Jobs that anacron starts are not compared with their timetable.
 - `overdue` does not run in the background or send alerts. Run it when you want to know, or from a script using the exit code.
 
 ## Licence
