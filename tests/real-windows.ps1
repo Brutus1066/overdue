@@ -39,3 +39,6 @@ if ($scan.errors) { throw "$($scan.errors)" }
 $ours = @($scan.jobs | Where-Object source -eq 'Task Scheduler').Count
 $theirs = @(Get-ScheduledTask | Where-Object TaskPath -notlike '\Microsoft\*').Count
 if ($ours -ne $theirs) { throw "$ours tasks, but Windows has $theirs" }
+"$ours tasks, as many as Windows has"
+# not the 1 that overdue ended with
+exit 0
