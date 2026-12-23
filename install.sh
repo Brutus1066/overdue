@@ -52,7 +52,7 @@ install -m 755 "$temp/overdue-$tag-linux-$arch/overdue" "$dir/overdue"
 
 echo "Installed $("$dir/overdue" --version) in $dir"
 case ":$PATH:" in
-  *":$dir:"*) echo "Try: overdue" ;;
+  *":$dir:"*) echo "Try: overdue, or overdue --demo" ;;
   *) echo "Add it to your PATH, then open a new terminal:"
      echo "  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.profile" ;;
 esac

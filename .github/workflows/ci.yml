@@ -16,14 +16,43 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo test --all-features --locked
+      - run: cargo build --locked
+      - name: The demo finds something wrong
+        shell: bash
+        run: |
+          code=0
+          ./target/debug/overdue --demo || code=$?
+          [ "$code" = 1 ]
+      # The tests use what the schedulers were seen to say. These two ask the real ones.
+      - name: Real cron and systemd
+        if: runner.os == 'Linux'
+        run: bash tests/real-linux.sh ./target/debug/overdue
+      - name: Real Task Scheduler
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/real-windows.ps1 ./target/debug/overdue.exe
 
   oldest-rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo +1.89 check --all-targets --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-audit --locked
+      # Fails on vulnerabilities; "unmaintained" notices are printed as warnings.
+      - run: cargo audit

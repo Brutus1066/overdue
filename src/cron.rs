@@ -7,7 +7,7 @@
 
 use crate::cronlog::{self, Log};
 use crate::schedule::{self, Parsed};
-use crate::{Job, Scan, Status, ago, files};
+use crate::{Job, Scan, Status, ago, command, files};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use std::path::Path;
 use std::process::Command;
@@ -29,14 +29,48 @@ pub struct Entry {
     pub user: String,
     pub when: Parsed,
     pub command: String,
+    /// The `PATH` and `SHELL` set above it in the file.
+    pub path: Option<String>,
+    pub shell: Option<String>,
+    /// The line ends as Windows ends lines. In a setting such as `A=1` cron removes that.
+    pub windows_end: bool,
+}
+
+/// `NAME = "value"` as cron reads it.
+fn setting(line: &str) -> Option<(&str, &str)> {
+    let (name, value) = line.split_once('=')?;
+    let bare = |s: &'static [char]| move |c: char| c.is_whitespace() || s.contains(&c);
+    let name = name.trim_matches(bare(&['"', '\'']));
+    let value = value.trim();
+    let quoted = ['"', '\'']
+        .iter()
+        .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q));
+    (!name.contains(char::is_whitespace)).then_some((name, quoted.unwrap_or(value)))
 }
 
 /// Reads the job lines of a crontab.
-pub fn entries(text: &str, user: Option<&str>) -> Vec<Entry> {
+pub fn entries(text: &str, user: Option<&str>, strict: bool) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut own_zone = false;
-    for (number, line) in text.lines().enumerate() {
+    let (mut path, mut shell) = (None, None);
+    for (number, line) in text.split('\n').enumerate() {
+        let windows_end = line.ends_with('\r');
         let line = line.trim();
+        if windows_end && line.is_empty() {
+            // Debian's cron takes this for a time it cannot read
+            if strict {
+                entries.push(Entry {
+                    line: number + 1,
+                    user: user.unwrap_or_default().to_string(),
+                    when: Parsed::Bad("it is empty but ends with a Windows line break".into()),
+                    command: String::new(),
+                    path: None,
+                    shell: None,
+                    windows_end,
+                });
+            }
+            continue;
+        }
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -44,9 +78,17 @@ pub fn entries(text: &str, user: Option<&str>) -> Vec<Entry> {
         // `PATH=/bin` and `MAILTO = ""` set the environment.
         if first.contains('=') || line[first.len()..].trim_start().starts_with('=') {
             own_zone |= first.starts_with("CRON_TZ");
+            match setting(line) {
+                Some(("PATH", value)) => path = Some(value.to_string()),
+                Some(("SHELL", value)) => shell = Some(value.to_string()),
+                _ => {}
+            }
             continue;
         }
-        let mut rest = line;
+        // Other versions than Debian's take a leading `-` for "do not log this".
+        let quiet = !strict && line.starts_with('-');
+        let mut rest = if quiet { &line[1..] } else { line };
+        let first = if quiet { &first[1..] } else { first };
         let mut next = || {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             let word = &rest[..end];
@@ -61,7 +103,7 @@ pub fn entries(text: &str, user: Option<&str>) -> Vec<Entry> {
         let user = user.map_or_else(|| next().to_string(), str::to_string);
         let when = match schedule::parse(&fields) {
             // its times are in a zone of its own, which is not looked up here
-            Parsed::At(_) if own_zone => Parsed::Unsure,
+            Parsed::At(_) if own_zone || quiet => Parsed::Unsure,
             when => when,
         };
         entries.push(Entry {
@@ -69,6 +111,9 @@ pub fn entries(text: &str, user: Option<&str>) -> Vec<Entry> {
             user,
             when,
             command: rest.to_string(),
+            path: path.clone(),
+            shell: shell.clone(),
+            windows_end,
         });
     }
     entries
@@ -105,7 +150,7 @@ pub fn jobs(
     now: Timestamp,
     zone: &TimeZone,
 ) -> Vec<Job> {
-    let entries = entries(text, source.user);
+    let entries = entries(text, source.user, source.strict);
     if source.strict
         && let Some(why) = refused(text, &entries, known)
     {
@@ -120,7 +165,16 @@ pub fn jobs(
         if let Parsed::Bad(why) = &e.when {
             job.find(Status::Broken, format!("cron cannot read its time: {why}"));
         }
-        check(&mut job, &e.command);
+        if e.windows_end {
+            job.find(
+                Status::Broken,
+                format!(
+                    "line {} ends with a Windows line break, which cron makes part of the command",
+                    e.line
+                ),
+            );
+        }
+        check(&mut job, e, source.strict);
         judge(&mut job, e, source, log, now, zone);
         jobs.push(job);
     }
@@ -207,24 +261,24 @@ fn judge(
     }
 }
 
-fn check(job: &mut Job, command: &str) {
-    let words = files::words(command);
-    // Leading `NAME=value` words are not the program.
-    let mut words = words.into_iter().skip_while(|w| w.contains('='));
-    let Some(program) = words.next() else {
+/// Where Debian's cron looks for programs unless the crontab says otherwise. It does not use
+/// the PATH in /etc/environment, which was tried.
+const PATH: &str = "/usr/bin:/bin";
+
+fn check(job: &mut Job, entry: &Entry, strict: bool) {
+    let shell = entry.shell.as_deref().unwrap_or("/bin/sh");
+    if files::is_missing(shell) {
+        job.find(Status::Broken, files::gone("shell", shell));
         return;
-    };
-    // `~`, `$VAR` and wildcards cannot be resolved here, so they are not judged.
-    let plain = |path: &str| !path.contains(['$', '~', '*', '?', '`']);
-    if plain(&program) && files::is_missing(&program) {
-        job.find(Status::Broken, format!("the program is gone: {program}"));
     }
-    let arguments: Vec<String> = words.collect();
-    if let Some(script) = files::script_in(&program, &arguments)
-        && plain(script)
-        && files::is_missing(script)
-    {
-        job.find(Status::Broken, format!("the script is gone: {script}"));
+    // Another kind of shell reads the line in its own way.
+    let name = shell.rsplit('/').next().unwrap_or(shell);
+    if !matches!(name, "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh") {
+        return;
+    }
+    let path = entry.path.as_deref().or(strict.then_some(PATH));
+    if let Some(why) = command::problem(&entry.command, path) {
+        job.find(Status::Broken, why);
     }
 }
 
@@ -309,7 +363,13 @@ fn run_parts(dir: &str, found: &mut Vec<Job>) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = format!("{dir}/{name}");
         let is_file = std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file());
-        if !is_file || leftover(&name) || runs.lines().any(|l| l.trim() == path) {
+        if !is_file || leftover(&name) {
+            continue;
+        }
+        if runs.lines().any(|l| l.trim() == path) {
+            if let Some(why) = files::cannot_start(&path, None) {
+                found.push(broken(&path, &why));
+            }
             continue;
         }
         if plain_name(&name) {

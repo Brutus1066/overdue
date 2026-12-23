@@ -28,20 +28,8 @@ pub struct Log {
 /// A command as cron writes it into the log: up to the first `%` (what follows is the job's
 /// input), with tabs spelled out.
 fn as_logged(command: &str) -> String {
-    let mut out = String::new();
-    let mut chars = command.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if chars.peek() == Some(&'%') => {
-                chars.next();
-                out.push('%');
-            }
-            '%' => break,
-            '\t' => out.push_str("^I"),
-            c => out.push(c),
-        }
-    }
-    out.trim_matches(|c| c == ' ').to_string()
+    let (command, _) = crate::command::before_percent(command);
+    command.replace('\t', "^I").trim_matches(' ').to_string()
 }
 
 impl Log {
@@ -162,9 +150,11 @@ fn hidden(hint: &str) -> bool {
         || hint.contains("insufficient permissions")
 }
 
+pub const NO_ACCESS: &str = "this account may not read cron's log (run overdue with sudo)";
+
 fn journal() -> Result<Log, String> {
     if sees_only_its_own() {
-        return Err("this account may not read cron's log (run overdue with sudo)".into());
+        return Err(NO_ACCESS.into());
     }
     let mut child = Command::new("journalctl")
         .args(["-t", "CRON", "-t", "cron", "-t", "CROND", "-t", "crond"])

@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.0 - 2026-12-23
+
+**Fixed**
+
+- **Windows: jobs that stopped months ago were never called late.** PowerShell's `Get-ScheduledTaskInfo` gives such runs a date in the year 2094. overdue now asks the Task Scheduler itself, which is also about three times as fast.
+- Windows: monthly tasks were never judged, and a task for certain days of the week only after two whole weeks. Both are now compared with the days they were due.
+- Windows: a task whose settings were made or changed after it was due is no longer called late, and an apostrophe in a path no longer leads to "the script is gone".
+- systemd: your own timers were left out, without a word, on systems without a D-Bus session.
+- systemd: a timer whose service is masked, or that had failed itself, was called fine or off.
+- cron: a path with an escaped space, and a command inside `NAME=$(...)`, are no longer called missing.
+- `--fresh`: a file with a date in the future no longer hides that nothing new arrives.
+- `overdue --json | head` no longer ends with an error message.
+
+**New**
+
+- cron: finds commands cut at a `%`, programs outside cron's `PATH`, a `PATH` with `$PATH` in it, quotes that are never closed, and crontabs with Windows line breaks. It also looks behind `cd`, `nice`, `timeout`, `env`, `sudo` and the like.
+- Linux: finds scripts that are not executable, have Windows line breaks, or ask for an interpreter that is not there, also in `/etc/cron.daily` and its siblings and in systemd services.
+- systemd: finds timers that can never fire, checks every command of a service, says when a service is skipped each time because of its conditions, and with `sudo` covers every user who is signed in.
+- Windows: start folders that are gone, drives that are away, scripts inside `powershell -Command`, one-time tasks that never ran, and more error numbers in words.
+- `--quiet` prints nothing when nothing is wrong. `--demo` shows made-up jobs of every kind.
+- The scheduler is shown next to each name, and hints say what to do next.
+
+Exit codes and the fields of `--json` and `--jsonl` are the same as in 0.2.0.
+
 ## 0.2.0
 
 - **Fixed: systemd was not checked at all on some machines.** One timer that is mentioned but not installed (common on Debian 13) made systemctl refuse the whole question, and overdue reported "NOT CHECKED".

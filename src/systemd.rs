@@ -4,7 +4,7 @@ use crate::{Job, Scan, Status, ago, files, span};
 use jiff::civil::DateTime;
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub type Unit = HashMap<String, String>;
@@ -15,8 +15,12 @@ pub fn units(text: &str) -> Vec<Unit> {
         .map(|block| {
             let mut unit = Unit::new();
             for (key, value) in block.lines().filter_map(|l| l.split_once('=')) {
-                // A service may list several commands. The first one is the one to check.
-                unit.entry(key.to_string()).or_insert(value.to_string());
+                // A service may list several commands, one on each line.
+                let old = unit.entry(key.to_string()).or_default();
+                if !old.is_empty() {
+                    old.push('\n');
+                }
+                old.push_str(value);
             }
             unit
         })
@@ -72,9 +76,8 @@ fn boot(now: Timestamp) -> Option<Timestamp> {
 }
 
 /// The program and command line out of
-/// `ExecStart={ path=/usr/bin/x ; argv[]=/usr/bin/x -a ; ... }`.
-fn command(service: &Unit) -> (&str, &str) {
-    let exec = get(service, "ExecStart");
+/// `{ path=/usr/bin/x ; argv[]=/usr/bin/x -a ; ignore_errors=no ; ... }`.
+fn command(exec: &str) -> (&str, &str) {
     let field = |name: &str| {
         exec.split_once(name)
             .and_then(|(_, rest)| rest.split_once(" ;"))
@@ -83,28 +86,81 @@ fn command(service: &Unit) -> (&str, &str) {
     (field("path="), field("argv[]="))
 }
 
+/// What the numbers mean that systemd gives when it could not even start the program.
+fn not_started(status: &str) -> Option<&'static str> {
+    Some(match status {
+        "200" => "the folder it starts in is not there",
+        "203" => "its program could not be started",
+        "216" => "its group does not exist",
+        "217" => "its user does not exist",
+        _ => return None,
+    })
+}
+
 /// Judges a service on its own, or the one a timer starts.
 fn judge_service(job: &mut Job, service: &Unit) {
-    let (program, line) = command(service);
-    job.command = line.to_string();
-    if get(service, "LoadState") == "not-found" {
-        let name = get(service, "Id");
-        job.find(Status::Broken, format!("{name} does not exist"));
-        return;
+    let name = get(service, "Id");
+    match get(service, "LoadState") {
+        "not-found" => {
+            job.find(Status::Broken, format!("{name} does not exist"));
+            return;
+        }
+        "masked" => {
+            job.find(
+                Status::Broken,
+                format!("{name} is masked, so nothing can start it (systemctl unmask {name})"),
+            );
+            return;
+        }
+        "bad-setting" | "error" => {
+            job.find(
+                Status::Broken,
+                format!("systemd cannot read {name} (systemd-analyze verify {name})"),
+            );
+            return;
+        }
+        _ => {}
     }
-    if files::is_missing(program) {
-        job.find(Status::Broken, format!("the program is gone: {program}"));
-    }
-    let arguments: Vec<String> = files::words(line).into_iter().skip(1).collect();
-    if let Some(script) = files::script_in(program, &arguments)
-        && files::is_missing(script)
-    {
-        job.find(Status::Broken, format!("the script is gone: {script}"));
+    let execs: Vec<&str> = get(service, "ExecStart").lines().collect();
+    let lines: Vec<&str> = execs.iter().map(|e| command(e).1).collect();
+    job.command = lines.join(" && ");
+    // With a root of its own, its paths are not the ones seen here.
+    let own_root = ["RootDirectory", "RootImage"]
+        .iter()
+        .any(|k| !matches!(get(service, k), "" | "/"));
+    for exec in execs.iter().filter(|_| !own_root) {
+        // `ExecStart=-/x`: whoever wrote it does not mind when it fails
+        if exec.contains(" ignore_errors=yes ") {
+            continue;
+        }
+        let (program, line) = command(exec);
+        if files::is_missing(program) {
+            job.find(Status::Broken, files::gone("program", program));
+            continue;
+        }
+        if let Some(why) = files::cannot_start(program, None) {
+            job.find(Status::Broken, why);
+        }
+        // systemd prints the words without the quotes that kept them together
+        let arguments: Vec<String> = line
+            .split_whitespace()
+            .skip(1)
+            .map(str::to_string)
+            .collect();
+        if let Some(script) = files::script_in(program, &arguments)
+            && files::is_missing(&script)
+        {
+            job.find(Status::Broken, files::gone("script", &script));
+        }
     }
     let result = get(service, "Result");
     if get(service, "ActiveState") == "failed" || !matches!(result, "" | "success") {
+        let status = get(service, "ExecMainStatus");
         let why = match result {
-            "exit-code" => format!("exit code {}", get(service, "ExecMainStatus")),
+            "exit-code" => match not_started(status) {
+                Some(why) => format!("{why} (exit code {status})"),
+                None => format!("exit code {status}"),
+            },
             "signal" => "it was killed by a signal".into(),
             "core-dump" => "it crashed".into(),
             "timeout" => "it took too long and was stopped".into(),
@@ -113,7 +169,18 @@ fn judge_service(job: &mut Job, service: &Unit) {
             other => other.to_string(),
         };
         job.find(Status::Failing, format!("the last run failed: {why}"));
+    } else if job.status == Status::Ok && skipped(service) {
+        job.status = Status::Off;
+        job.reasons.push(format!(
+            "each time, systemd skips {name} because its conditions are not met"
+        ));
     }
+}
+
+/// systemd skips a unit on purpose when its conditions are not met, for example one that only
+/// makes sense outside a virtual machine.
+fn skipped(unit: &Unit) -> bool {
+    get(unit, "ConditionResult") == "no" && !get(unit, "ConditionTimestamp").is_empty()
 }
 
 /// A job that started and never came back, such as a copy to a share that went away.
@@ -133,18 +200,19 @@ pub fn judge_timer(
         let after = since_boot(get(timer, "NextElapseUSecMonotonic"))?;
         boot?.checked_add(after).ok()
     });
-    // systemd skips a unit on purpose when its conditions are not met, for
-    // example one that only makes sense outside a virtual machine.
-    let skipped =
-        get(timer, "ConditionResult") == "no" && !get(timer, "ConditionTimestamp").is_empty();
     if get(timer, "ActiveState") != "active" {
-        if skipped {
+        if skipped(timer) {
             job.status = Status::Off;
             job.reasons
                 .push("its conditions are not met on this machine".into());
             return job;
         }
-        if get(timer, "UnitFileState").starts_with("enabled") {
+        if get(timer, "ActiveState") == "failed" {
+            job.find(
+                Status::Broken,
+                "the timer itself has failed, so it no longer fires (journalctl -u shows why)",
+            );
+        } else if get(timer, "UnitFileState").starts_with("enabled") {
             job.find(
                 Status::Broken,
                 "it is enabled but not running, so it will not fire",
@@ -158,6 +226,18 @@ pub fn judge_timer(
     {
         let due = ago(next, now);
         job.find(Status::Late, format!("it was due {due} and has not fired"));
+    } else if get(timer, "SubState") == "elapsed" && job.last_run.is_none() {
+        // Running, but with no next time and no run since the machine started.
+        if get(timer, "TimersCalendar").is_empty() {
+            job.find(
+                Status::Broken,
+                "it has never fired and never will: it only counts from its own last run (add OnActiveSec= or OnBootSec=)",
+            );
+        } else {
+            job.status = Status::Off;
+            job.reasons.push("its date is past".into());
+            return job;
+        }
     }
     match service {
         Some(service) => {
@@ -188,63 +268,156 @@ pub fn judge_failed(service: &Unit) -> Job {
     job
 }
 
-const PROPERTIES: &str = "--property=Id,Unit,LoadState,ActiveState,UnitFileState,Result,\
+const PROPERTIES: &str = "--property=Id,Unit,LoadState,ActiveState,SubState,UnitFileState,Result,\
 ExecMainStatus,ExecStart,LastTriggerUSec,NextElapseUSecRealtime,NextElapseUSecMonotonic,\
-ConditionResult,ConditionTimestamp,Type,InactiveExitTimestamp";
+TimersCalendar,ConditionResult,ConditionTimestamp,Type,InactiveExitTimestamp,\
+RootDirectory,RootImage";
 
-fn systemctl(user: bool, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("systemctl");
-    command
-        .arg("--no-pager")
-        .env("TZ", "UTC")
-        .env("LC_ALL", "C");
-    if user {
-        command.arg("--user");
+/// The systemd that runs the machine, or the one of a user who is signed in.
+struct Scope {
+    /// Added to the names of its jobs.
+    label: String,
+    session: Option<Session>,
+}
+
+struct Session {
+    dir: PathBuf,
+    uid: u32,
+    gid: u32,
+    /// Whether it is somebody else's. Only root may ask that one.
+    other: bool,
+}
+
+#[cfg(unix)]
+fn become_user(command: &mut Command, session: &Session) {
+    use std::os::unix::process::CommandExt;
+    if session.other {
+        command.uid(session.uid).gid(session.gid).current_dir("/");
     }
-    crate::output(command.args(args))
 }
 
-fn show(user: bool, names: &[String]) -> Result<Vec<Unit>, String> {
-    if names.is_empty() {
-        return Ok(Vec::new());
+#[cfg(not(unix))]
+fn become_user(_: &mut Command, session: &Session) {
+    let _ = (session.uid, session.gid, session.other);
+}
+
+/// The sessions this account may ask: its own, and as root everybody's.
+#[cfg(unix)]
+fn sessions() -> Vec<Scope> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/run/user").into_iter().flatten() {
+        let Some(dir) = entry.ok().map(|e| e.path()) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&dir) else {
+            continue;
+        };
+        let other = meta.uid() != me;
+        // Without it there is no systemd for this user. The D-Bus socket next to it may be
+        // missing where systemd is there.
+        let there = matches!(dir.join("systemd/private").try_exists(), Ok(true));
+        if (other && me != 0) || !there {
+            continue;
+        }
+        let label = if other {
+            format!(" (user {})", account(meta.uid()))
+        } else {
+            " (user)".into()
+        };
+        found.push(Scope {
+            label,
+            session: Some(Session {
+                dir,
+                uid: meta.uid(),
+                gid: meta.gid(),
+                other,
+            }),
+        });
     }
-    let mut args = vec!["show", "--timestamp=unix", PROPERTIES, "--"];
-    args.extend(names.iter().map(String::as_str));
-    systemctl(user, &args).map(|text| units(&text))
+    found
 }
 
-fn names(user: bool, filter: &[&str]) -> Result<Vec<String>, String> {
-    let mut args = vec!["list-units", "--all", "--plain", "--no-legend", "--full"];
-    args.extend_from_slice(filter);
-    let text = systemctl(user, &args)?;
-    Ok(text
-        .lines()
-        .filter_map(|l| l.split_whitespace().next())
-        .map(str::to_string)
-        .collect())
+#[cfg(not(unix))]
+fn sessions() -> Vec<Scope> {
+    Vec::new()
 }
 
-fn read(user: bool) -> Result<Vec<Job>, String> {
-    let mut timers = show(user, &names(user, &["--type=timer"])?)?;
-    // Another unit only mentions it; it was never installed, so it is nobody's job.
-    timers.retain(|t| get(t, "LoadState") != "not-found");
-    // systemctl refuses the whole question when one name in it is empty.
-    let mut wanted: Vec<String> = timers.iter().map(|t| get(t, "Unit").to_string()).collect();
-    wanted.retain(|n| !n.is_empty());
-    let services = show(user, &wanted)?;
-    let now = Timestamp::now();
-    let boot = boot(now);
-    let mut jobs: Vec<Job> = timers
-        .iter()
-        .map(|t| {
-            let service = services.iter().find(|s| get(s, "Id") == get(t, "Unit"));
-            judge_timer(t, service, boot, now)
-        })
-        .collect();
-    let mut failed = names(user, &["--type=service", "--state=failed"])?;
-    failed.retain(|n| !wanted.contains(n));
-    jobs.extend(show(user, &failed)?.iter().map(judge_failed));
-    Ok(jobs)
+#[cfg(unix)]
+fn account(uid: u32) -> String {
+    let uid = uid.to_string();
+    crate::output(Command::new("getent").args(["passwd", &uid]))
+        .ok()
+        .and_then(|line| line.split(':').next().map(str::to_string))
+        .filter(|name| !name.is_empty())
+        .unwrap_or(uid)
+}
+
+impl Scope {
+    fn systemctl(&self, args: &[&str]) -> Result<String, String> {
+        let mut command = Command::new("systemctl");
+        command
+            .arg("--no-pager")
+            .env("TZ", "UTC")
+            .env("LC_ALL", "C");
+        if let Some(session) = &self.session {
+            command
+                .arg("--user")
+                .env("XDG_RUNTIME_DIR", &session.dir)
+                .env_remove("DBUS_SESSION_BUS_ADDRESS");
+            become_user(&mut command, session);
+        }
+        crate::output(command.args(args))
+    }
+
+    fn show(&self, names: &[String]) -> Result<Vec<Unit>, String> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args = vec!["show", "--timestamp=unix", PROPERTIES, "--"];
+        args.extend(names.iter().map(String::as_str));
+        self.systemctl(&args).map(|text| units(&text))
+    }
+
+    fn names(&self, filter: &[&str]) -> Result<Vec<String>, String> {
+        let mut args = vec!["list-units", "--all", "--plain", "--no-legend", "--full"];
+        args.extend_from_slice(filter);
+        let text = self.systemctl(&args)?;
+        Ok(text
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_string)
+            .collect())
+    }
+
+    fn read(&self) -> Result<Vec<Job>, String> {
+        let mut timers = self.show(&self.names(&["--type=timer"])?)?;
+        // Another unit only mentions it; it was never installed, so it is nobody's job.
+        timers.retain(|t| get(t, "LoadState") != "not-found");
+        // systemctl refuses the whole question when one name in it is empty.
+        let mut wanted: Vec<String> = timers.iter().map(|t| get(t, "Unit").to_string()).collect();
+        wanted.retain(|n| !n.is_empty());
+        let services = self.show(&wanted)?;
+        let now = Timestamp::now();
+        let boot = boot(now);
+        let mut jobs: Vec<Job> = timers
+            .iter()
+            .map(|t| {
+                let service = services.iter().find(|s| get(s, "Id") == get(t, "Unit"));
+                judge_timer(t, service, boot, now)
+            })
+            .collect();
+        let mut failed = self.names(&["--type=service", "--state=failed"])?;
+        failed.retain(|n| !wanted.contains(n));
+        jobs.extend(self.show(&failed)?.iter().map(judge_failed));
+        for job in &mut jobs {
+            job.name.push_str(&self.label);
+        }
+        Ok(jobs)
+    }
 }
 
 pub fn collect(scan: &mut Scan) {
@@ -252,25 +425,15 @@ pub fn collect(scan: &mut Scan) {
     if !Path::new("/run/systemd/system").is_dir() {
         return;
     }
-    // As root through sudo, or over ssh, there is often no user session to ask.
-    let session =
-        std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists());
-    let scopes: &[(bool, &str)] = if session {
-        &[(false, "systemd"), (true, "systemd (your user)")]
-    } else {
-        &[(false, "systemd")]
-    };
-    for &(user, who) in scopes {
-        match read(user) {
-            Ok(mut jobs) => {
-                if user {
-                    for job in &mut jobs {
-                        job.name = format!("{} (user)", job.name);
-                    }
-                }
-                scan.jobs.append(&mut jobs);
-            }
-            Err(e) => scan.errors.push(format!("{who}: {e}")),
+    let mut scopes = vec![Scope {
+        label: String::new(),
+        session: None,
+    }];
+    scopes.extend(sessions());
+    for scope in scopes {
+        match scope.read() {
+            Ok(mut jobs) => scan.jobs.append(&mut jobs),
+            Err(e) => scan.errors.push(format!("systemd{}: {e}", scope.label)),
         }
     }
 }
@@ -317,5 +480,75 @@ mod tests {
         let busy = since("Sun 2026-12-20 11:00:00 UTC");
         assert_eq!(busy.status, Status::Ok);
         assert_eq!(busy.next_run, "2026-12-20T12:30:00Z".parse().ok());
+    }
+
+    /// The units below are what systemd 257 printed for real ones.
+    fn judged(timer: &str, service: &str) -> Job {
+        let unit = |t: &str| units(t).remove(0);
+        judge_timer(
+            &unit(&format!("Id=a.timer\nUnit=a.service\n{timer}\n")),
+            Some(&unit(&format!("Id=a.service\n{service}\n"))),
+            None,
+            "2026-12-23T21:21:00Z".parse().unwrap(),
+        )
+    }
+
+    #[test]
+    fn timers_that_run_but_never_start_anything() {
+        let waiting = "LoadState=loaded\nActiveState=active\nSubState=waiting";
+        let elapsed = "LoadState=loaded\nActiveState=active\nSubState=elapsed\nNextElapseUSecMonotonic=infinity\nLastTriggerUSec=";
+        let fine = "LoadState=loaded\nActiveState=inactive\nResult=success";
+        let status = |t: &str, s: &str| judged(t, s).status;
+        assert_eq!(status(waiting, fine), Status::Ok);
+        assert_eq!(status(elapsed, fine), Status::Broken);
+        let past = format!(
+            "{elapsed}\nTimersCalendar={{ OnCalendar=2020-01-01 00:00:00 ; next_elapse=(null) }}"
+        );
+        assert_eq!(status(&past, fine), Status::Off);
+        // it did its one run after the start of the machine
+        let ran = elapsed.replace("Trigger", "TriggerX")
+            + "\nLastTriggerUSec=Wed 2026-12-23 20:00:00 UTC";
+        assert_eq!(status(&ran, fine), Status::Ok);
+        for state in ["masked", "bad-setting", "not-found"] {
+            let service = format!("LoadState={state}\nActiveState=inactive\nResult=success");
+            assert_eq!(status(waiting, &service), Status::Broken, "{state}");
+        }
+        // a timer whose service was masked while it ran; nobody had enabled it
+        let failed = "ActiveState=failed\nSubState=failed\nResult=resources\nUnitFileState=static";
+        assert_eq!(status(failed, fine), Status::Broken);
+        let unmet = format!("{fine}\nConditionResult=no\nConditionTimestamp=@1798060819");
+        assert_eq!(status(waiting, &unmet), Status::Off);
+        // before its first run the conditions have not been looked at
+        let new = format!("{fine}\nConditionResult=no\nConditionTimestamp=");
+        assert_eq!(status(waiting, &new), Status::Ok);
+    }
+
+    #[test]
+    fn every_command_of_a_service_is_looked_at() {
+        let gone = std::env::temp_dir().join("overdue-no-such-program");
+        let gone = gone.display();
+        let exec = |errors: &str| {
+            format!(
+                "LoadState=loaded\nResult=success\nExecStart={{ path=relative ; argv[]=relative -a ; ignore_errors=no ; }}\nExecStart={{ path={gone} ; argv[]={gone} b ; ignore_errors={errors} ; }}"
+            )
+        };
+        let job = judged("ActiveState=active", &exec("no"));
+        assert_eq!(job.status, Status::Broken);
+        assert_eq!(job.command, format!("relative -a && {gone} b"));
+        assert_eq!(
+            judged("ActiveState=active", &exec("yes")).status,
+            Status::Ok
+        );
+        let rooted = exec("no") + "\nRootDirectory=/srv/x";
+        assert_eq!(judged("ActiveState=active", &rooted).status, Status::Ok);
+    }
+
+    #[test]
+    fn why_systemd_could_not_start_it() {
+        let job = judged("ActiveState=active", "Result=exit-code\nExecMainStatus=217");
+        assert_eq!(
+            job.reasons,
+            ["the last run failed: its user does not exist (exit code 217)"]
+        );
     }
 }

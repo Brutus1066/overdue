@@ -1,9 +1,12 @@
 //! Finds scheduled jobs that have quietly stopped working.
 
+pub mod command;
 pub mod cron;
 pub mod cronlog;
+pub mod demo;
 pub mod files;
 pub mod fresh;
+pub mod report;
 pub mod schedule;
 pub mod systemd;
 pub mod windows;
@@ -106,6 +109,14 @@ pub struct Scan {
     pub errors: Vec<String>,
 }
 
+impl Scan {
+    /// Worst first, then by name.
+    pub(crate) fn sort(&mut self) {
+        self.jobs
+            .sort_by_cached_key(|j| (j.status, j.name.to_lowercase()));
+    }
+}
+
 /// Reads every scheduler on this machine. `system` includes Windows' own tasks. `fresh` are
 /// the folders that jobs should keep filling.
 pub fn scan(system: bool, fresh: &[fresh::Rule]) -> Scan {
@@ -125,8 +136,7 @@ pub fn scan(system: bool, fresh: &[fresh::Rule]) -> Scan {
             Err(e) => scan.errors.push(e),
         }
     }
-    scan.jobs
-        .sort_by_cached_key(|j| (j.status, j.name.to_lowercase()));
+    scan.sort();
     scan
 }
 
@@ -142,6 +152,19 @@ pub(crate) fn span(d: jiff::SignedDuration) -> String {
         s => (s, "second"),
     };
     format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "every day", "every 36 hours".
+pub(crate) fn interval(d: jiff::SignedDuration) -> String {
+    let text = match d.as_secs() {
+        s if s % 86_400 == 0 => format!("{} days", s / 86_400),
+        s if s % 3_600 == 0 => format!("{} hours", s / 3_600),
+        _ => span(d),
+    };
+    match text.strip_prefix("1 ") {
+        Some(unit) => format!("every {}", unit.trim_end_matches('s')),
+        None => format!("every {text}"),
+    }
 }
 
 /// Runs a system program and returns what it printed.

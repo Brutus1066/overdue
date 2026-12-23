@@ -77,6 +77,9 @@ impl Field {
                 }
                 None => (part, 1),
             };
+            if range.starts_with('-') {
+                return Err(Problem::Bad(format!("\"{part}\" is not a {}", self.what)));
+            }
             let (from, to) = if range == "*" {
                 (self.low, self.high)
             } else if let Some((from, to)) = range.split_once('-') {

@@ -170,9 +170,9 @@ dependencies = [
 
 [[package]]
 name = "kindware-core"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f0cc62a027b3c9a455c40bf2707da12e13bf6b6944fe7798f21c6e8aeaa4a62"
+checksum = "9a0f181ce44a012f48cedcefc4a701215f7550b4fcad374fe91c4413c7afd896"
 dependencies = [
  "clap",
  "serde",
@@ -199,7 +199,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "overdue"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anstream",
  "anstyle",

@@ -1,7 +1,7 @@
 //! A job can end with success and have done nothing. What it was meant to make tells: is
 //! there a file, is it recent, and is it about as big as the ones before?
 
-use crate::{Job, Status, ago, span};
+use crate::{Job, Status, ago, interval};
 use jiff::{SignedDuration, Timestamp};
 use std::path::{Path, PathBuf};
 
@@ -112,6 +112,14 @@ pub fn size(bytes: u64) -> String {
 
 pub fn judge(rule: &Rule, mut files: Vec<Found>, now: Timestamp) -> Job {
     let mut job = Job::new(rule.path.to_string_lossy(), "files");
+    // A date in the future would hide for good that nothing new arrives.
+    let soon = now + SignedDuration::from_hours(24);
+    let any = !files.is_empty();
+    files.retain(|f| f.changed <= soon);
+    if any && files.is_empty() {
+        job.find(Status::Unknown, "all its files have a date in the future");
+        return job;
+    }
     files.sort_by(|a, b| b.changed.cmp(&a.changed).then(a.path.cmp(&b.path)));
     let Some(newest) = files.first() else {
         job.find(Status::Broken, "there is no file in it");
@@ -126,10 +134,10 @@ pub fn judge(rule: &Rule, mut files: Vec<Found>, now: Timestamp) -> Job {
         job.find(
             Status::Late,
             format!(
-                "its newest file ({}) is from {}, and there should be one every {}",
+                "its newest file ({}) is from {}, and there should be one {}",
                 name(newest),
                 ago(newest.changed, now),
-                span(rule.within)
+                interval(rule.within)
             ),
         );
     }
@@ -240,6 +248,11 @@ mod tests {
             late.reasons
         );
         assert_eq!(dumps(&[]).status, Status::Broken);
+        // a file from the future does not make the old ones recent
+        let future = with("2031-01-01T00:00:00Z", 1);
+        assert_eq!(future.status, Status::Late, "{:?}", future.reasons);
+        let only = dumps(&[("b/9.gz", "2031-01-01T00:00:00Z", 1)]);
+        assert_eq!(only.status, Status::Unknown);
     }
 
     #[test]
