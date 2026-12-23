@@ -173,8 +173,15 @@ fn ends_a_job_that_hangs_with_all_it_started() {
 #[test]
 fn a_turn_is_left_out_while_the_one_before_runs() {
     let place = Place::new("overlap");
+    // it runs until the test lets it end, however slow the machine is
+    let script = if cfg!(windows) {
+        "for /l %i in (1,1,300) do if exist end (exit 0) else ping -n 2 127.0.0.1 >nul"
+    } else {
+        "while [ ! -e end ]; do sleep 0.1; done"
+    };
     let mut first = place
-        .job(&["--timeout", "6s"], sleep())
+        .job(&["--timeout", "5m"], script)
+        .current_dir(&place.0)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -197,7 +204,8 @@ fn a_turn_is_left_out_while_the_one_before_runs() {
         code(&place.overdue(&["forget", "job"]).output().unwrap()),
         2
     );
-    first.wait().unwrap();
+    std::fs::write(place.0.join("end"), "").unwrap();
+    assert!(first.wait().unwrap().success());
     assert_eq!(place.record()["runs"].as_array().unwrap().len(), 1);
 }
 
