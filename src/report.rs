@@ -68,6 +68,16 @@ fn job(out: &mut String, job: &Job, details: bool, now: Timestamp) {
     if let Some(next) = job.next_run.filter(|n| *n > now) {
         line("next run:", &local(next));
     }
+    let Some(record) = &job.record else { return };
+    if let Some(summary) = crate::record::summary(record) {
+        line("history: ", &summary);
+    }
+    if record.output.iter().any(|l| !l.trim().is_empty()) {
+        line("printed: ", "the end of its last run");
+        for l in &record.output {
+            let _ = writeln!(out, "{INDENT}{FAINT}|{FAINT:#} {}", plain(l));
+        }
+    }
 }
 
 pub fn text(scan: &Scan, show: Show, now: Timestamp) -> String {
@@ -127,6 +137,9 @@ pub fn text(scan: &Scan, show: Show, now: Timestamp) -> String {
     let blind = |j: &Job| j.reasons.iter().any(|r| r == cronlog::NO_ACCESS);
     if !show.all && scan.jobs.iter().any(blind) {
         hint("Whether cron jobs still start is in cron's log: sudo overdue");
+    }
+    if show.all && scan.jobs.iter().any(|j| j.status == Status::Ran) {
+        hint("To know how a cron job ends, start it with overdue run: overdue run --help");
     }
     if show.left_out {
         hint("Windows' own tasks are left out: overdue --system");

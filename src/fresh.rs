@@ -19,26 +19,15 @@ impl std::str::FromStr for Rule {
         let example = "write it as PATH=AGE, such as /backup=2d (m, h, d or w)";
         // a path may contain `=` itself
         let (path, age) = text.rsplit_once('=').ok_or(example)?;
-        let split = age.len() - age.chars().last().map_or(0, char::len_utf8);
-        let (n, unit) = age.split_at(split);
-        let minutes = match unit {
-            "m" => 1,
-            "h" => 60,
-            "d" => 60 * 24,
-            "w" => 60 * 24 * 7,
-            _ => return Err(example.into()),
-        };
-        let n: i64 = n
-            .parse()
-            .ok()
-            .filter(|n| (1..=5000).contains(n))
+        let within = crate::time_span(age)
+            .filter(|d| d.as_secs() >= 60)
             .ok_or(example)?;
         if path.is_empty() {
             return Err(example.into());
         }
         Ok(Rule {
             path: path.into(),
-            within: SignedDuration::from_mins(n * minutes),
+            within,
         })
     }
 }

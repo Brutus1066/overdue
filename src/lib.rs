@@ -6,7 +6,9 @@ pub mod cronlog;
 pub mod demo;
 pub mod files;
 pub mod fresh;
+pub mod record;
 pub mod report;
+pub mod run;
 pub mod schedule;
 pub mod systemd;
 pub mod windows;
@@ -64,6 +66,22 @@ pub struct Job {
     pub command: String,
     pub last_run: Option<Timestamp>,
     pub next_run: Option<Timestamp>,
+    /// Whose job it is, when that is somebody else's than the one who asks.
+    #[serde(skip)]
+    pub account: Option<String>,
+    #[serde(skip)]
+    pub due: Option<Due>,
+    /// What `overdue run` wrote down about it.
+    #[serde(skip)]
+    pub record: Option<record::Record>,
+}
+
+/// By when a job must have run, or it has missed two turns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Due {
+    pub missed: Timestamp,
+    /// The timetable is known to be at least that old.
+    pub certain: bool,
 }
 
 impl Job {
@@ -76,6 +94,9 @@ impl Job {
             command: String::new(),
             last_run: None,
             next_run: None,
+            account: None,
+            due: None,
+            record: None,
         }
     }
 
@@ -130,6 +151,7 @@ pub fn scan(system: bool, fresh: &[fresh::Rule]) -> Scan {
         scan.errors
             .push("only Windows and Linux are supported".into());
     }
+    record::attach(&mut scan, Timestamp::now());
     for rule in fresh {
         match fresh::check(rule, Timestamp::now()) {
             Ok(job) => scan.jobs.push(job),
@@ -165,6 +187,22 @@ pub(crate) fn interval(d: jiff::SignedDuration) -> String {
         Some(unit) => format!("every {}", unit.trim_end_matches('s')),
         None => format!("every {text}"),
     }
+}
+
+/// `90s`, `15m`, `36h`, `2d` or `1w`.
+pub fn time_span(text: &str) -> Option<jiff::SignedDuration> {
+    let split = text.len() - text.chars().last().map_or(0, char::len_utf8);
+    let (n, unit) = text.split_at(split);
+    let seconds = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => return None,
+    };
+    let n: i64 = n.parse().ok().filter(|n| (1..=100_000).contains(n))?;
+    Some(jiff::SignedDuration::from_secs(n * seconds))
 }
 
 /// Runs a system program and returns what it printed.

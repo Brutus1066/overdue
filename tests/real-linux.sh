@@ -11,11 +11,14 @@ unit() { printf '%b\n' "$2" | sudo tee "/etc/systemd/system/$1" > /dev/null; }
 cron real-percent '* * * * * root echo a > /tmp/real-$(date +%F)'
 cron real-fine '* * * * * root echo a > /tmp/real-fine'
 cron real-path '* * * * * root real-tool'
-printf '#!/bin/sh\n' | sudo tee /usr/local/bin/real-tool > /dev/null
+printf '#!/bin/sh\ntrue\n' | sudo tee /usr/local/bin/real-tool > /dev/null
 sudo chmod 755 /usr/local/bin/real-tool
 printf '#!/bin/bash\r\ntrue\r\n' | sudo tee /usr/local/bin/real-crlf > /dev/null
 sudo chmod 755 /usr/local/bin/real-crlf
 cron real-crlf '* * * * * root /usr/local/bin/real-crlf'
+sudo install -m 755 "$overdue" /usr/local/bin/overdue
+cron real-run '* * * * * root /usr/local/bin/overdue run --name real-run -- sh -c "echo disk full; exit 3"'
+cron real-good '* * * * * root /usr/local/bin/overdue run --name real-good --timeout 1m -- /usr/local/bin/real-tool'
 
 unit real-loop.service '[Service]\nType=oneshot\nExecStart=/bin/true'
 unit real-loop.timer '[Timer]\nOnUnitActiveSec=1h'
@@ -41,5 +44,7 @@ expect /etc/cron.d/real-percent:1 broken 'first %'
 expect /etc/cron.d/real-path:1 broken 'write /usr/local/bin/real-tool'
 expect /etc/cron.d/real-crlf:1 broken 'Windows line breaks'
 expect /etc/cron.d/real-fine:1 ran 'last started'
+expect '/etc/cron.d/real-run:1 (real-run)' failing 'exit code 3.*disk full'
+expect '/etc/cron.d/real-good:1 (real-good)' ok ''
 expect real-loop.timer broken 'never fired'
 expect real-fails.timer failing 'exit code 7'

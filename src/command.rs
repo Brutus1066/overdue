@@ -289,6 +289,17 @@ fn program_problem(
     }
 
     let base = name.rsplit('/').next().unwrap_or(name);
+    if base == "overdue" && arguments.first().is_some_and(|w| w.text == "run") {
+        let at = arguments.iter().position(|w| w.text == "--")?;
+        let [program, arguments @ ..] = &arguments[at + 1..] else {
+            return None;
+        };
+        if program.open {
+            return None;
+        }
+        // no shell stands between, so there are no builtins either
+        return program_problem(program, arguments, folder, path);
+    }
     if let Some((_, valued)) = STARTERS.iter().find(|(n, _)| *n == base) {
         // sudo looks for programs in places of its own
         let mut path = path.filter(|_| base != "sudo");

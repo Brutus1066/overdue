@@ -7,7 +7,7 @@
 
 use crate::cronlog::{self, Log};
 use crate::schedule::{self, Parsed};
-use crate::{Job, Scan, Status, ago, command, files};
+use crate::{Due, Job, Scan, Status, ago, command, files};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use std::path::Path;
 use std::process::Command;
@@ -162,6 +162,18 @@ pub fn jobs(
     for e in &entries {
         let mut job = Job::new(format!("{}:{}", source.name, e.line), "cron");
         job.command = e.command.clone();
+        // as root, a crontab may be somebody else's
+        job.account = Some(e.user.clone());
+        if let Parsed::At(schedule) = &e.when
+            && let Some([_, before]) = schedule.last_two(now, zone)
+            && let Ok(missed) = before.checked_sub(SLACK)
+            && source.changed.is_none_or(|changed| changed <= missed)
+        {
+            job.due = Some(Due {
+                missed,
+                certain: source.changed.is_some(),
+            });
+        }
         if let Parsed::Bad(why) = &e.when {
             job.find(Status::Broken, format!("cron cannot read its time: {why}"));
         }

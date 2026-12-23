@@ -125,6 +125,7 @@ fn judge_service(job: &mut Job, service: &Unit) {
     let lines: Vec<&str> = execs.iter().map(|e| command(e).1).collect();
     job.command = lines.join(" && ");
     // With a root of its own, its paths are not the ones seen here.
+    job.account = Some(get(service, "User").to_string()).filter(|u| !u.is_empty());
     let own_root = ["RootDirectory", "RootImage"]
         .iter()
         .any(|k| !matches!(get(service, k), "" | "/"));
@@ -271,7 +272,7 @@ pub fn judge_failed(service: &Unit) -> Job {
 const PROPERTIES: &str = "--property=Id,Unit,LoadState,ActiveState,SubState,UnitFileState,Result,\
 ExecMainStatus,ExecStart,LastTriggerUSec,NextElapseUSecRealtime,NextElapseUSecMonotonic,\
 TimersCalendar,ConditionResult,ConditionTimestamp,Type,InactiveExitTimestamp,\
-RootDirectory,RootImage";
+RootDirectory,RootImage,User";
 
 /// The systemd that runs the machine, or the one of a user who is signed in.
 struct Scope {
@@ -305,9 +306,7 @@ fn become_user(_: &mut Command, session: &Session) {
 #[cfg(unix)]
 fn sessions() -> Vec<Scope> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(me) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
-        return Vec::new();
-    };
+    let me = rustix::process::geteuid().as_raw();
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/run/user").into_iter().flatten() {
         let Some(dir) = entry.ok().map(|e| e.path()) else {
@@ -415,6 +414,11 @@ impl Scope {
         jobs.extend(self.show(&failed)?.iter().map(judge_failed));
         for job in &mut jobs {
             job.name.push_str(&self.label);
+            job.account = match &self.session {
+                // the system's own jobs run as root unless they say otherwise
+                None => job.account.take().or(Some("root".into())),
+                Some(session) => Some(session.uid.to_string()),
+            };
         }
         Ok(jobs)
     }

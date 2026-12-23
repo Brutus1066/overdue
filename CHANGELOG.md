@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.0 - 2026-12-23
+
+**New: `overdue run --name NAME -- COMMAND`**
+
+- Put it in front of a command in a crontab, and `overdue` knows how each run ended, how long it took and the last lines it printed. Such a job is `OK` or `FAILING` instead of `STARTED`, also without root.
+- Leaves a turn out while the one before is still running, ends a job that hangs (`--timeout`), tries again (`--retry`, `--wait`), and prints nothing when the job worked.
+- The job runs even when nothing can be written down.
+- `--every` watches a job of a scheduler `overdue` cannot read. `overdue forget NAME` removes a record.
+- A crontab line that goes through `overdue run` is checked for what it really runs.
+
+**Changed**
+
+- `run` and `forget` are commands now. To look for jobs with such a name, write `overdue -- run`.
+- `--fresh` also takes an age in seconds from `60s`.
+
+Everything else, with the exit codes and the fields of `--json` and `--jsonl`, is the same as in 1.0.0.
+
 ## 1.0.0 - 2026-12-23
 
 **Fixed**

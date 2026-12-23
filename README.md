@@ -6,7 +6,7 @@ Which of your scheduled jobs have quietly stopped working?
 
 ![overdue finding a broken and a failing job](https://raw.githubusercontent.com/Brutus1066/overdue/main/docs/overdue.png)
 
-A backup task that has failed since March looks exactly like one that works: neither says anything. `overdue` reads your scheduler and tells you which is which. It needs no setup, no server and no changes to your jobs, and it uses no network.
+A backup task that has failed since March looks exactly like one that works: neither says anything. `overdue` reads your scheduler and tells you which is which. It needs no setup, no server and no changes to your jobs, and it uses no network. Put `overdue run` in front of a job, and it also knows how each run ended and what it printed.
 
 ```
 BROKEN      /etc/cron.d/backup:2  cron
@@ -53,6 +53,7 @@ overdue backup          # what jobs with "backup" in the name run, and when
 overdue -i "Sync notes" # leave a job out
 overdue --system        # Windows: include Windows' own tasks
 overdue --fresh /backup=2d   # is there a new backup, and is it a real one?
+overdue run --name backup -- /opt/backup.sh   # in a crontab: run it and write down how it went
 sudo overdue            # Linux: also cron's log and other users' jobs
 overdue --quiet         # nothing at all when nothing is wrong
 overdue --json          # everything, for scripts
@@ -70,6 +71,39 @@ Exit code: `0` nothing wrong, `1` something is, `2` something could not be check
 ```
 
 Anywhere else, use the exit code in a script of your own.
+
+## Knowing how a job ended
+
+cron starts a job and forgets it. Put `overdue run` in front of the command:
+
+```
+30 3 * * * /usr/local/bin/overdue run --name backup --timeout 2h -- /opt/backup.sh
+```
+
+From then on `overdue` says how it went:
+
+```
+FAILING     /etc/cron.d/backup:4 (offsite)  cron
+            the last run ended with exit code 255 after 2 seconds
+            the last thing it printed: ssh: connect to host nas port 22: No route to host
+            it failed 2 times in a row; the last good run was 2 days ago
+```
+
+- **It is quiet when the job works** and prints everything when it does not. So cron only sends mail about a failure.
+- **A turn is left out while the one before is still running**, so a slow backup never runs twice at once.
+- **`--timeout 2h`** ends a job that hangs, together with all it started: first politely, after 10 seconds for good. On Windows at once.
+- **`--retry 3 --wait 5m`** tries again when it fails.
+- **`--ok 0,24`** lists the exit codes that mean it worked, such as 24 for rsync or `0-7` for robocopy.
+- **`--every 1d`** is for schedulers `overdue` cannot read, such as the one of a hosting panel. cron, systemd and the Task Scheduler do not need it.
+- **`--show`** passes on the output as it comes. **`--no-output`** writes none of it down; use it when a job prints secrets.
+
+The job always comes first: when the disk is full or a record cannot be written, it runs anyway and the trouble is only mentioned.
+
+`overdue backup` shows the last lines it printed and how long it usually takes. The last 30 runs are kept, with the last 20 lines of the newest one, in a file only the job's own account can read: `/var/lib/overdue` for root, `~/.local/state/overdue` for others, `%LOCALAPPDATA%\overdue` on Windows. Nothing is sent anywhere. `overdue forget backup` removes it.
+
+Everything after `--` is started directly, without a shell. For pipes, `>` or `&&` write `-- sh -c '...'`. In a crontab, `%` still has to be written as `\%`.
+
+The exit code is the job's own, or `0` when `--ok` lists it. `124` it took longer than `--timeout`, `126` it cannot be started, `127` there is no such program, `75` the run before is still going.
 
 ## What it reports
 
@@ -136,12 +170,17 @@ The newest file must be younger than the age (`m`, `h`, `d`, `w`), must not be e
 
 ## What it cannot see
 
-- **How a cron job ended**, unless cron is set to log failures. Such a job is called `STARTED`, never fine. Without access to cron's log it is `CAN'T TELL`.
+- **How a cron job ended**, unless it goes through `overdue run` or cron is set to log failures. Such a job is called `STARTED`, never fine. Without access to cron's log it is `CAN'T TELL`.
 - **Other people's jobs.** Without administrator or root rights, some jobs are hidden from you.
 - **A job that "succeeds" and does nothing.** If a script swallows its errors and exits with 0, the scheduler sees success, and so does `overdue`, unless you use `--fresh`.
 - **A PC that was off.** A job that missed its turns because the computer was off or asleep is still reported as late: the job really did not run. `overdue` says when the task is not set to catch up afterwards, which is usually the fix.
+- **What another account wrote down.** With `sudo`, `overdue` also reads the records of other users' jobs. On Windows it only sees those of your own account, not of tasks that run as SYSTEM; the Task Scheduler still knows their exit codes.
 - Jobs that anacron starts are not compared with their timetable.
 - macOS is not supported.
+
+## Thanks
+
+`overdue run` was inspired by [jobber](https://github.com/dshearer/jobber), a replacement for cron that remembered how each job ended. No code was taken from it.
 
 ## Licence
 

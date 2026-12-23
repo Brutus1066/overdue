@@ -10,14 +10,16 @@ $fine = New-ScheduledTaskAction -Execute $cmd -Argument '/c exit 0'
 $fails = New-ScheduledTaskAction -Execute $cmd -Argument '/c exit 7'
 $gone = New-ScheduledTaskAction -Execute 'C:\no such\tool.exe'
 $script = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -Command `"& 'C:\no such\job.ps1' -All`""
+$recorded = New-ScheduledTaskAction -Execute (Resolve-Path $overdue).Path -Argument 'run --name real-run -- cmd /c "echo disk full& exit 3"'
 $old = New-ScheduledTaskTrigger -Once -At (Get-Date).AddHours(-5)
 Register-ScheduledTask real-fine -Trigger $daily -Action $fine | Out-Null
 Register-ScheduledTask real-fails -Trigger $daily -Action $fails | Out-Null
+Register-ScheduledTask real-run -Trigger $daily -Action $recorded | Out-Null
 Register-ScheduledTask real-gone -Trigger $daily -Action $gone | Out-Null
 Register-ScheduledTask real-script -Trigger $daily -Action $script | Out-Null
 Register-ScheduledTask real-old -Trigger $old -Action $fine | Out-Null
 Register-ScheduledTask real-off -Trigger $daily -Action $fine | Disable-ScheduledTask | Out-Null
-'real-fine', 'real-fails' | ForEach-Object { Start-ScheduledTask $_ }
+'real-fine', 'real-fails', 'real-run' | ForEach-Object { Start-ScheduledTask $_ }
 Start-Sleep 5
 
 $scan = (& $overdue --json | Out-String) | ConvertFrom-Json
@@ -29,6 +31,8 @@ function Expect($name, $status, $reason) {
 }
 Expect real-fine ok ''
 Expect real-fails failing 'exit code 7'
+Expect real-run failing 'exit code 3 after'
+Expect real-run failing 'disk full'
 Expect real-gone broken 'the program is gone: C:\no such\tool.exe'
 Expect real-script broken 'the script is gone: C:\no such\job.ps1'
 # made after its time: nobody can say it was missed

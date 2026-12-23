@@ -4,6 +4,7 @@
 use crate::cron::{self, Source};
 use crate::cronlog::Log;
 use crate::fresh::{self, Found};
+use crate::record::{self, End, Record, Run};
 use crate::windows::{self, Action, Task, Trigger};
 use crate::{Scan, systemd};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
@@ -13,6 +14,7 @@ const CRONTAB: &str = "\
 30 3 * * * root backup-db --all
 0 5 * * * root tar czf home-$(date +%F).tgz home
 */10 * * * * root renew-certs
+15 2 * * * root overdue run --name offsite -- rsync -a /backup nas:
 ";
 
 pub fn scan(now: Timestamp) -> Scan {
@@ -57,6 +59,11 @@ pub fn scan(now: Timestamp) -> Scan {
         Some(3),
         "(root) CMD (renew-certs)",
     );
+    log.add(
+        before(10),
+        Some(4),
+        "(root) CMD (overdue run --name offsite -- rsync -a /backup nas:)",
+    );
     let source = Source {
         name: "/etc/cron.d/backup",
         changed: Some(before(24 * 90)),
@@ -71,6 +78,23 @@ pub fn scan(now: Timestamp) -> Scan {
         now,
         &TimeZone::UTC,
     ));
+
+    let mut record = Record::new("offsite", before(24 * 60));
+    for (hours, code, seconds) in [(82, 0, 1_260), (58, 0, 1_320), (34, 255, 2), (10, 255, 2)] {
+        let run = Run {
+            start: before(hours),
+            seconds,
+            end: End::Exit(code),
+            ok: code == 0,
+        };
+        let output = vec!["ssh: connect to host nas port 22: No route to host".into()];
+        record.finish(run, output);
+    }
+    if let Some(job) = scan.jobs.iter_mut().find(|j| j.command.contains("offsite")) {
+        job.name.push_str(" (offsite)");
+        record::judge(job, &record, Some(false), now);
+        job.record = Some(record);
+    }
 
     for (timer, service) in [
         (
@@ -127,9 +151,10 @@ mod tests {
         assert_eq!(status("backup:1"), Status::Late);
         assert_eq!(status("backup:2"), Status::Broken);
         assert_eq!(status("backup:3"), Status::Ran);
+        assert_eq!(status("offsite"), Status::Failing);
         assert_eq!(status("cleanup"), Status::Broken);
         assert_eq!(status("reports"), Status::Failing);
         assert_eq!(status("/backup/db"), Status::Failing);
-        assert_eq!(scan.jobs.len(), 9);
+        assert_eq!(scan.jobs.len(), 10);
     }
 }
